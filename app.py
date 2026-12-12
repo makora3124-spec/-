@@ -23,7 +23,7 @@ from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-to-a-random-secret-key")
-app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 最大10MB
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 最大5MB（負荷軽減のため調整）
 
 # ブラウザのタブ名
 BROWSER_TITLE = "コミュニティ案内所"
@@ -44,8 +44,9 @@ USER_STATS_FILE = os.path.join(DATA_DIR, "user_stats.json")
 
 DEVICE_COOKIE_NAME = "board_device_id"
 NUMERIC_ID_COOKIE_NAME = "board_numeric_id"
-ACTIVE_WINDOW_SECONDS = int(os.environ.get("ACTIVE_WINDOW_SECONDS", "30"))
+ACTIVE_WINDOW_SECONDS = int(os.environ.get("ACTIVE_WINDOW_SECONDS", "60"))
 POST_COOLDOWN_SECONDS = int(os.environ.get("POST_COOLDOWN_SECONDS", "300"))  # 5分
+STATS_SAVE_MIN_INTERVAL = float(os.environ.get("STATS_SAVE_MIN_INTERVAL", "15.0"))
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 ALLOWED_TYPES = ("LINE", "Discord")
@@ -61,6 +62,8 @@ ADMIN_PASSWORD_HASH = generate_password_hash(RAW_ADMIN_PASSWORD)
 
 _STATS_LOCK = threading.Lock()
 _ACTIVE_VISITORS: dict[str, float] = {}
+_LAST_STATS_SAVE_TS = 0.0
+_STATS_DIRTY = False
 
 _COOLDOWN_LOCK = threading.Lock()
 _LAST_POST_TIMES: dict[str, float] = {}
@@ -113,6 +116,22 @@ def save_user_stats(stats_dict) -> None:
 
 
 user_stats = load_user_stats()
+
+
+def _flush_user_stats_locked(now_ts: float, force: bool = False) -> None:
+    global _LAST_STATS_SAVE_TS, _STATS_DIRTY
+    if not _STATS_DIRTY:
+        return
+    if not force and (now_ts - _LAST_STATS_SAVE_TS) < STATS_SAVE_MIN_INTERVAL:
+        return
+    save_user_stats(user_stats)
+    _LAST_STATS_SAVE_TS = now_ts
+    _STATS_DIRTY = False
+
+
+def flush_user_stats_if_needed(force: bool = True) -> None:
+    with _STATS_LOCK:
+        _flush_user_stats_locked(time.time(), force=force)
 
 
 def _visitor_key() -> str:
@@ -199,6 +218,7 @@ def _prune_expired_visitors_locked(now_ts: float) -> None:
 
 
 def record_user_activity(count_unique: bool = True, is_active_now: bool = True) -> dict:
+    global _STATS_DIRTY
     now_ts = time.time()
     vkey = _visitor_key()
 
@@ -217,9 +237,11 @@ def record_user_activity(count_unique: bool = True, is_active_now: bool = True) 
             user_stats["known_users"] = known_list
             user_stats["total_users"] = max(int(user_stats.get("total_users") or 0) + 1, len(known_list))
             user_stats["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            save_user_stats(user_stats)
+            _STATS_DIRTY = True
+            _flush_user_stats_locked(now_ts, force=False)
         else:
             user_stats["total_users"] = max(int(user_stats.get("total_users") or 0), len(known_list))
+            _flush_user_stats_locked(now_ts, force=False)
 
         total_count = int(user_stats.get("total_users") or 0)
 
@@ -236,6 +258,7 @@ def mark_visitor_inactive() -> int:
     with _STATS_LOCK:
         _prune_expired_visitors_locked(now_ts)
         _ACTIVE_VISITORS.pop(vkey, None)
+        _flush_user_stats_locked(now_ts, force=False)
         return len(_ACTIVE_VISITORS)
 
 
@@ -243,6 +266,7 @@ def get_user_counts() -> dict:
     now_ts = time.time()
     with _STATS_LOCK:
         _prune_expired_visitors_locked(now_ts)
+        _flush_user_stats_locked(now_ts, force=False)
         active_count = len(_ACTIVE_VISITORS)
         known_list = list(user_stats.get("known_users") or [])
         total_count = max(int(user_stats.get("total_users") or 0), len(known_list))
@@ -320,7 +344,6 @@ banned_users = load_banned_users()
 
 
 def load_device_id_map():
-    """端末キー -> 8桁数字ID の紐づけを読み込む"""
     if os.path.isfile(DEVICE_IDS_FILE):
         try:
             with open(DEVICE_IDS_FILE, "r", encoding="utf-8") as f:
@@ -517,7 +540,7 @@ def save_icon_file(file_storage, cropped_data_url: str = "") -> str:
             raw_bytes = base64.b64decode(b64_part, validate=True)
         except Exception:
             return "__INVALID__"
-        if not raw_bytes or len(raw_bytes) > 5 * 1024 * 1024:
+        if not raw_bytes or len(raw_bytes) > 1 * 1024 * 1024:
             return "__INVALID__"
         safe_name = secure_filename(f"{uuid.uuid4().hex}.png")
         with open(os.path.join(UPLOAD_FOLDER, safe_name), "wb") as f:
@@ -591,35 +614,35 @@ def get_filtered_posts(
 
     norm_ban_name = (ban_target_name or "").strip().lower()
     norm_ban_num = (ban_target_numeric_id or "").strip()
-
-    filtered_posts = list(posts)
-    if norm_ban_name or norm_ban_num:
-        filtered_posts = [
-            p for p in filtered_posts
-            if (norm_ban_name and (p.get("author_name") or "").strip().lower() == norm_ban_name)
-            or (norm_ban_num and (p.get("author_numeric_id") or "").strip() == norm_ban_num)
-        ]
-
-    if selected_service != "all":
-        filtered_posts = [p for p in filtered_posts if p["type"] == selected_service]
-    if selected_item != "all":
-        filtered_posts = [p for p in filtered_posts if p["category"] == selected_item]
-    if selected_category_filter != "all":
-        filtered_posts = [p for p in filtered_posts if p.get("subcategory") == selected_category_filter]
-
     query = (search_query or "").strip().lower()
-    if query:
-        filtered_posts = [
-            p for p in filtered_posts
-            if query in (p.get("title") or "").lower()
-            or query in (p.get("desc") or "").lower()
-            or query in (p.get("author_name") or "").lower()
-            or query in (p.get("author_numeric_id") or "").lower()
-            or query in (p.get("subcategory") or "").lower()
-            or query in (p.get("type") or "").lower()
-            or query in (p.get("category") or "").lower()
-            or query in (p.get("created_at") or "").lower()
-        ]
+
+    filtered_posts = []
+    for p in posts:
+        if norm_ban_name or norm_ban_num:
+            name_ok = bool(norm_ban_name and (p.get("author_name") or "").strip().lower() == norm_ban_name)
+            num_ok = bool(norm_ban_num and (p.get("author_numeric_id") or "").strip() == norm_ban_num)
+            if not (name_ok or num_ok):
+                continue
+        if selected_service != "all" and p["type"] != selected_service:
+            continue
+        if selected_item != "all" and p["category"] != selected_item:
+            continue
+        if selected_category_filter != "all" and p.get("subcategory") != selected_category_filter:
+            continue
+        if query:
+            haystack = " ".join([
+                str(p.get("title") or ""),
+                str(p.get("desc") or ""),
+                str(p.get("author_name") or ""),
+                str(p.get("author_numeric_id") or ""),
+                str(p.get("subcategory") or ""),
+                str(p.get("type") or ""),
+                str(p.get("category") or ""),
+                str(p.get("created_at") or ""),
+            ]).lower()
+            if query not in haystack:
+                continue
+        filtered_posts.append(p)
 
     is_newest = sort_order == "newest"
     filtered_posts.sort(key=lambda p: (p["updated_at"], p["id"]), reverse=is_newest)
@@ -632,7 +655,7 @@ POSTS_LIST_FRAGMENT = """
       <div class="card">
         <div class="author-row">
           {% if post.icon_filename %}
-            <img src="{{ url_for('uploaded_icon', filename=post.icon_filename) }}" alt="{{ post.author_name }}のアイコン" class="avatar">
+            <img src="{{ url_for('uploaded_icon', filename=post.icon_filename) }}" alt="{{ post.author_name }}のアイコン" class="avatar" loading="lazy" decoding="async">
           {% else %}
             <span class="avatar-fallback">{{ post.author_name[:1] if post.author_name else "?" }}</span>
           {% endif %}
@@ -1312,7 +1335,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     <div class="row">
       <label>アイコン画像 (写真フォルダから選択・任意):<br>
       <input type="file" id="iconInput" name="icon" accept="image/*"></label>
-      <div class="meta">対応形式: PNG/JPG/JPEG/GIF/WEBP (切り抜いたアイコンも端末に保存されます)</div>
+      <div class="meta">対応形式: PNG/JPG/JPEG/GIF/WEBP・最大5MB (切り抜いたアイコンも端末に保存されます)</div>
       <input type="hidden" id="croppedIconData" name="cropped_icon">
 
       <div id="miniIconBox" class="mini-icon-box">
@@ -1547,6 +1570,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
   syncMailboxGlow();
 
   const publicActiveUsersEl = document.getElementById("publicActiveUsers");
+  let lastActivePingMs = Date.now();
 
   function buildVisitorParams() {
     const params = new URLSearchParams();
@@ -1566,6 +1590,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       const params = buildVisitorParams();
       if (pingActive) {
         params.set("ping", "1");
+        lastActivePingMs = Date.now();
       }
       const query = params.toString();
       const url = "{{ url_for('active_users_api') }}" + (query ? "?" + query : "");
@@ -1597,15 +1622,13 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     setInterval(function() {
       if (!document.hidden) {
         refreshPublicActiveUsers(true);
-      } else {
-        refreshPublicActiveUsers(false);
       }
-    }, 10000);
+    }, 30000);
 
     document.addEventListener("visibilitychange", function() {
       if (document.hidden) {
         notifyVisitorLeft();
-      } else {
+      } else if (Date.now() - lastActivePingMs > 8000) {
         refreshPublicActiveUsers(true);
       }
     });
@@ -1687,7 +1710,9 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     refreshUserStatsBtn.addEventListener("click", refreshAdminTotalUsers);
   }
   if (adminHeaderTotalUsers || adminTotalUsersValue) {
-    setInterval(refreshAdminTotalUsers, 30000);
+    setInterval(function() {
+      if (!document.hidden) refreshAdminTotalUsers();
+    }, 60000);
   }
 
   const banNameInput = document.getElementById("banNameInput");
@@ -1703,6 +1728,8 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
+
+  let banPreviewTimer = null;
 
   async function refreshBanTargetPreview() {
     if (!banNameInput || !banNumericIdInput || !banTargetPostsCount || !banTargetPostsPreview) return;
@@ -1746,11 +1773,16 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     } catch (e) {}
   }
 
+  function scheduleBanTargetPreview() {
+    clearTimeout(banPreviewTimer);
+    banPreviewTimer = setTimeout(refreshBanTargetPreview, 250);
+  }
+
   if (banNameInput) {
-    banNameInput.addEventListener("input", refreshBanTargetPreview);
+    banNameInput.addEventListener("input", scheduleBanTargetPreview);
   }
   if (banNumericIdInput) {
-    banNumericIdInput.addEventListener("input", refreshBanTargetPreview);
+    banNumericIdInput.addEventListener("input", scheduleBanTargetPreview);
   }
   if (inspectBanUserPostsBtn) {
     inspectBanUserPostsBtn.addEventListener("click", function() {
@@ -1797,7 +1829,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     subcategoryInput.value = selected;
     subcategoryInput.disabled = !enabled;
 
-    subcategoryButtons.innerHTML = "";
+    const frag = document.createDocumentFragment();
     options.forEach(function(item) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -1808,8 +1840,10 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
         subcategoryInput.value = item;
         renderSubcategoryButtons(true);
       });
-      subcategoryButtons.appendChild(btn);
+      frag.appendChild(btn);
     });
+    subcategoryButtons.innerHTML = "";
+    subcategoryButtons.appendChild(frag);
   }
 
   function syncFormSteps() {
@@ -1871,7 +1905,10 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     clearSearchBtn.style.display = (hasQ || hasCat) ? "inline-block" : "none";
   }
 
-  async function runSearchInPlace() {
+  let searchDebounceTimer = null;
+  let lastSearchKey = "";
+
+  async function runSearchInPlace(force) {
     if (!postsListContainer) return;
     const params = new URLSearchParams();
     params.set("service", searchServiceInput ? searchServiceInput.value : "all");
@@ -1887,8 +1924,12 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     }
     syncClearSearchButton();
 
+    const queryKey = params.toString();
+    if (!force && queryKey === lastSearchKey) return;
+    lastSearchKey = queryKey;
+
     try {
-      const res = await fetch("{{ url_for('search_posts_api') }}?" + params.toString(), {
+      const res = await fetch("{{ url_for('search_posts_api') }}?" + queryKey, {
         headers: { "X-Requested-With": "fetch" }
       });
       if (!res.ok) return;
@@ -1899,24 +1940,40 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     } catch (e) {}
   }
 
+  function scheduleSearchInPlace(delayMs) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(function() {
+      runSearchInPlace(false);
+    }, delayMs);
+  }
+
   if (searchForm) {
     searchForm.addEventListener("submit", function(e) {
       e.preventDefault();
-      runSearchInPlace();
+      clearTimeout(searchDebounceTimer);
+      runSearchInPlace(true);
     });
   }
 
   if (searchCategorySelect) {
     searchCategorySelect.addEventListener("change", function() {
-      runSearchInPlace();
+      runSearchInPlace(true);
+    });
+  }
+
+  if (searchQueryInput) {
+    searchQueryInput.addEventListener("input", function() {
+      syncClearSearchButton();
+      scheduleSearchInPlace(300);
     });
   }
 
   if (clearSearchBtn) {
     clearSearchBtn.addEventListener("click", function() {
+      clearTimeout(searchDebounceTimer);
       if (searchQueryInput) searchQueryInput.value = "";
       if (searchCategorySelect) searchCategorySelect.value = "all";
-      runSearchInPlace();
+      runSearchInPlace(true);
     });
   }
 
@@ -1944,6 +2001,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
 
   const MIN_ZOOM = 0.5;
   const MAX_ZOOM = 3;
+  const MAX_SOURCE_DIM = 800;
 
   const ctx = canvas.getContext("2d");
   let img = new Image();
@@ -2042,7 +2100,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     outCanvas.height = outSize;
     const octx = outCanvas.getContext("2d");
     octx.imageSmoothingEnabled = true;
-    octx.imageSmoothingQuality = "high";
+    octx.imageSmoothingQuality = "medium";
     const ratio = outSize / canvas.width;
     octx.save();
     octx.beginPath();
@@ -2082,6 +2140,48 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     updateSavedBadge();
   }
 
+  function setWorkingImageFromSource(srcUrl, autoCommit) {
+    const rawImg = new Image();
+    rawImg.onload = function() {
+      const longest = Math.max(rawImg.width || 1, rawImg.height || 1);
+      if (longest > MAX_SOURCE_DIM) {
+        const scale = MAX_SOURCE_DIM / longest;
+        const workCanvas = document.createElement("canvas");
+        workCanvas.width = Math.max(1, Math.round(rawImg.width * scale));
+        workCanvas.height = Math.max(1, Math.round(rawImg.height * scale));
+        const wctx = workCanvas.getContext("2d");
+        wctx.imageSmoothingEnabled = true;
+        wctx.imageSmoothingQuality = "medium";
+        wctx.drawImage(rawImg, 0, 0, workCanvas.width, workCanvas.height);
+        img = new Image();
+        img.onload = function() {
+          hasImage = true;
+          resetPosition();
+          syncCropVisibility();
+          if (autoCommit) {
+            croppedIconData.value = buildCroppedDataUrl();
+            saveToDevice();
+          } else {
+            updateSavedBadge();
+          }
+        };
+        img.src = workCanvas.toDataURL("image/png");
+      } else {
+        img = rawImg;
+        hasImage = true;
+        resetPosition();
+        syncCropVisibility();
+        if (autoCommit) {
+          croppedIconData.value = buildCroppedDataUrl();
+          saveToDevice();
+        } else {
+          updateSavedBadge();
+        }
+      }
+    };
+    rawImg.src = srcUrl;
+  }
+
   function loadFromDevice() {
     try {
       const savedName = localStorage.getItem(STORAGE_NAME_KEY);
@@ -2092,14 +2192,8 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       const savedIcon = localStorage.getItem(STORAGE_ICON_KEY);
       if (savedIcon && savedIcon.startsWith("data:image/png;base64,")) {
         croppedIconData.value = savedIcon;
-        img = new Image();
-        img.onload = function() {
-          hasImage = true;
-          resetPosition();
-          syncCropVisibility();
-          updateSavedBadge();
-        };
-        img.src = savedIcon;
+        setWorkingImageFromSource(savedIcon, false);
+        return;
       }
     } catch (e) {}
     syncCropVisibility();
@@ -2164,18 +2258,15 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
   iconInput.addEventListener("change", function() {
     const file = iconInput.files && iconInput.files[0];
     if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      alert("画像サイズは5MB以下にしてください。");
+      iconInput.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = function(ev) {
-      img = new Image();
-      img.onload = function() {
-        hasImage = true;
-        isCompact = false;
-        syncCropVisibility();
-        resetPosition();
-        croppedIconData.value = buildCroppedDataUrl();
-        saveToDevice();
-      };
-      img.src = ev.target.result;
+      isCompact = false;
+      setWorkingImageFromSource(ev.target.result, true);
     };
     reader.readAsDataURL(file);
   });
@@ -2431,6 +2522,7 @@ def leave_site_api():
 def admin_user_stats_api():
     if not is_admin():
         return jsonify({"error": "forbidden"}), 403
+    flush_user_stats_if_needed(force=True)
     counts = get_user_counts()
     return jsonify({
         "total_users": counts["total_users"],
@@ -2691,7 +2783,9 @@ def uploaded_icon(filename):
     if (is_site_paused() or is_user_banned()) and not is_admin():
         return "", 403
     safe_name = secure_filename(filename)
-    return send_from_directory(UPLOAD_FOLDER, safe_name)
+    resp = make_response(send_from_directory(UPLOAD_FOLDER, safe_name))
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -2820,7 +2914,7 @@ def index():
         saved_icon = save_icon_file(icon_file, cropped_icon)
         if saved_icon == "__INVALID__":
             return render_board(
-                error="アイコン画像の形式またはサイズが不正です。",
+                error="アイコン画像の形式またはサイズ（5MB以下）が不正です。",
                 selected_service=selected_service,
                 selected_item=selected_item,
                 selected_category_filter=selected_category_filter,
