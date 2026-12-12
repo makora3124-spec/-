@@ -656,6 +656,25 @@ body { font-family: sans-serif; max-width: 820px; margin: 24px auto; padding: 0 
 .ban-banner { border: 1px solid #f5c2c7; background: #fff5f5; color: #842029; border-radius: 8px; padding: 18px; margin: 16px 0; }
 .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .title-row h1 { margin: 0; }
+.online-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.3;
+  border-radius: 999px;
+  border: 1px solid #a3cfbb;
+  background: #d1e7dd;
+  color: #0f5132;
+  font-weight: bold;
+}
+.online-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #198754;
+}
 
 .mailbox-btn {
   display: inline-flex;
@@ -849,6 +868,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
   {% endif %}
   <div class="title-row">
     <h1>{{ board_title }}</h1>
+    <span class="online-pill"><span class="online-dot"></span>現在利用中: <span id="publicActiveUsers">{{ active_users_count }}</span>人</span>
     <button type="button" id="toggleMailboxBtn" class="mailbox-btn" data-notice-id="{{ announcement_id }}">
       <span class="unread-dot"></span>メールボックス
     </button>
@@ -875,6 +895,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
   {% endif %}
   <div class="title-row">
     <h1>{{ board_title }}</h1>
+    <span class="online-pill"><span class="online-dot"></span>現在利用中: <span id="publicActiveUsers">{{ active_users_count }}</span>人</span>
     <button type="button" id="toggleMailboxBtn" class="mailbox-btn" data-notice-id="{{ announcement_id }}">
       <span class="unread-dot"></span>メールボックス
     </button>
@@ -963,6 +984,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
 {% else %}
   <div class="title-row">
     <h1>{{ board_title }}</h1>
+    <span class="online-pill"><span class="online-dot"></span>現在利用中: <span id="publicActiveUsers">{{ active_users_count }}</span>人</span>
     <button type="button" id="toggleMailboxBtn" class="mailbox-btn" data-notice-id="{{ announcement_id }}">
       <span class="unread-dot"></span>メールボックス
     </button>
@@ -982,7 +1004,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       <div class="admin-menu-header">
         <strong>管理者メニュー{% if site_paused %}（一般ユーザー利用一時停止中）{% endif %}</strong>
         <div class="admin-menu-btns">
-          <button type="button" id="openUsersStatsBtn" class="admin-menu-item-btn {% if active_admin_panel == 'users' %}active{% endif %}">利用者人数 (<span id="adminHeaderActiveUsers">{{ active_users_count }}</span>人利用中 / 累計<span id="adminHeaderTotalUsers">{{ total_users_count }}</span>人)</button>
+          <button type="button" id="openUsersStatsBtn" class="admin-menu-item-btn {% if active_admin_panel == 'users' %}active{% endif %}">累計利用者数 (<span id="adminHeaderTotalUsers">{{ total_users_count }}</span>人)</button>
           <button type="button" id="openAddCategoryBtn" class="admin-menu-item-btn {% if active_admin_panel == 'category' %}active{% endif %}">カテゴリーの追加</button>
           <button type="button" id="openAnnouncementBtn" class="admin-menu-item-btn {% if active_admin_panel == 'announcement' %}active{% endif %}">お知らせ</button>
           <button type="button" id="openPausePanelBtn" class="admin-menu-item-btn {% if active_admin_panel == 'pause' %}active{% endif %}">利用一時停止</button>
@@ -994,12 +1016,9 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       <div id="adminUsersDrawer" class="admin-drawer" style="{% if active_admin_panel != 'users' %}display:none;{% endif %}">
         <div class="stats-grid">
           <div class="stat-card">
-            累計利用者数（コード更新後も保持）: <strong id="adminTotalUsersValue">{{ total_users_count }}</strong> 人
+            累計利用者数（アプデ後も保持）: <strong id="adminTotalUsersValue">{{ total_users_count }}</strong> 人
           </div>
-          <div class="stat-card">
-            現在利用中の人数（直近{{ active_window_seconds }}秒）: <strong id="adminActiveUsersValue">{{ active_users_count }}</strong> 人
-          </div>
-          <button type="button" id="refreshUserStatsBtn" class="done-btn">人数を更新</button>
+          <button type="button" id="refreshUserStatsBtn" class="done-btn">累計人数を更新</button>
         </div>
         <div class="meta">
           保存ファイル: <code>{{ user_stats_file }}</code>{% if user_stats_updated_at %} / 最終更新: {{ user_stats_updated_at }}{% endif %}
@@ -1374,6 +1393,26 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
   }
   syncMailboxGlow();
 
+  const publicActiveUsersEl = document.getElementById("publicActiveUsers");
+
+  async function refreshPublicActiveUsers() {
+    if (!publicActiveUsersEl) return;
+    try {
+      const res = await fetch("{{ url_for('active_users_api') }}", {
+        headers: { "X-Requested-With": "fetch" }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data.active_users === "number") {
+        publicActiveUsersEl.textContent = String(data.active_users);
+      }
+    } catch (e) {}
+  }
+
+  if (publicActiveUsersEl) {
+    setInterval(refreshPublicActiveUsers, 30000);
+  }
+
   const panelConfig = [
     {
       btn: document.getElementById("openUsersStatsBtn"),
@@ -1422,40 +1461,32 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
   });
 
   const adminTotalUsersValue = document.getElementById("adminTotalUsersValue");
-  const adminActiveUsersValue = document.getElementById("adminActiveUsersValue");
   const adminHeaderTotalUsers = document.getElementById("adminHeaderTotalUsers");
-  const adminHeaderActiveUsers = document.getElementById("adminHeaderActiveUsers");
   const refreshUserStatsBtn = document.getElementById("refreshUserStatsBtn");
 
-  function applyUserCountsToDom(data) {
-    if (!data) return;
-    if (typeof data.total_users === "number") {
-      if (adminTotalUsersValue) adminTotalUsersValue.textContent = String(data.total_users);
-      if (adminHeaderTotalUsers) adminHeaderTotalUsers.textContent = String(data.total_users);
-    }
-    if (typeof data.active_users === "number") {
-      if (adminActiveUsersValue) adminActiveUsersValue.textContent = String(data.active_users);
-      if (adminHeaderActiveUsers) adminHeaderActiveUsers.textContent = String(data.active_users);
-    }
+  function applyTotalUsersToDom(data) {
+    if (!data || typeof data.total_users !== "number") return;
+    if (adminTotalUsersValue) adminTotalUsersValue.textContent = String(data.total_users);
+    if (adminHeaderTotalUsers) adminHeaderTotalUsers.textContent = String(data.total_users);
   }
 
-  async function refreshAdminUserStats() {
-    if (!adminTotalUsersValue && !adminActiveUsersValue && !adminHeaderTotalUsers) return;
+  async function refreshAdminTotalUsers() {
+    if (!adminTotalUsersValue && !adminHeaderTotalUsers) return;
     try {
       const res = await fetch("{{ url_for('admin_user_stats_api') }}", {
         headers: { "X-Requested-With": "fetch" }
       });
       if (!res.ok) return;
       const data = await res.json();
-      applyUserCountsToDom(data);
+      applyTotalUsersToDom(data);
     } catch (e) {}
   }
 
   if (refreshUserStatsBtn) {
-    refreshUserStatsBtn.addEventListener("click", refreshAdminUserStats);
+    refreshUserStatsBtn.addEventListener("click", refreshAdminTotalUsers);
   }
   if (adminHeaderTotalUsers || adminTotalUsersValue) {
-    setInterval(refreshAdminUserStats, 30000);
+    setInterval(refreshAdminTotalUsers, 30000);
   }
 
   const banNameInput = document.getElementById("banNameInput");
@@ -2175,12 +2206,26 @@ def render_board(
     return attach_device_cookies(resp, dev_id, num_id)
 
 
+@app.route("/api/active-users")
+def active_users_api():
+    if (is_site_paused() or is_user_banned()) and not is_admin():
+        return jsonify({"active_users": 0, "blocked": True}), 403
+    if not is_admin():
+        counts = record_user_activity(count_unique=False)
+    else:
+        counts = get_user_counts()
+    return jsonify({"active_users": counts["active_users"]})
+
+
 @app.route("/admin/user-stats")
 def admin_user_stats_api():
     if not is_admin():
         return jsonify({"error": "forbidden"}), 403
     counts = get_user_counts()
-    return jsonify(counts)
+    return jsonify({
+        "total_users": counts["total_users"],
+        "updated_at": counts["updated_at"],
+    })
 
 
 @app.route("/admin/ban", methods=["POST"])
