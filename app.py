@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import random
+import threading
+import time
 import uuid
 from datetime import datetime
 from flask import (
@@ -28,14 +30,20 @@ BROWSER_TITLE = "コミュニティ案内所"
 BOARD_TITLE = "コミュニティ案内所"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR", BASE_DIR)
+os.makedirs(DATA_DIR, exist_ok=True)
+
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 CATEGORIES_FILE = os.path.join(BASE_DIR, "categories.json")
 SITE_STATE_FILE = os.path.join(BASE_DIR, "site_state.json")
 BANNED_USERS_FILE = os.path.join(BASE_DIR, "banned_users.json")
 DEVICE_IDS_FILE = os.path.join(BASE_DIR, "device_ids.json")
+USER_STATS_FILE = os.path.join(DATA_DIR, "user_stats.json")
+
 DEVICE_COOKIE_NAME = "board_device_id"
 NUMERIC_ID_COOKIE_NAME = "board_numeric_id"
+ACTIVE_WINDOW_SECONDS = int(os.environ.get("ACTIVE_WINDOW_SECONDS", "120"))
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 ALLOWED_TYPES = ("LINE", "Discord")
@@ -48,6 +56,119 @@ DEFAULT_BAN_MESSAGE = "管理者によりアカウントの利用が停止（垢
 
 RAW_ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "私は猿です")
 ADMIN_PASSWORD_HASH = generate_password_hash(RAW_ADMIN_PASSWORD)
+
+_STATS_LOCK = threading.Lock()
+_ACTIVE_VISITORS: dict[str, float] = {}
+
+
+def _write_json_atomic(filepath: str, payload) -> None:
+    tmp_path = f"{filepath}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, filepath)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def load_user_stats():
+    default_stats = {
+        "total_users": 0,
+        "known_users": [],
+        "updated_at": "",
+    }
+    if os.path.isfile(USER_STATS_FILE):
+        try:
+            with open(USER_STATS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                known = [str(x).strip() for x in (data.get("known_users") or []) if str(x).strip()]
+                known = list(dict.fromkeys(known))
+                raw_total = data.get("total_users", len(known))
+                try:
+                    total = max(int(raw_total), len(known))
+                except (TypeError, ValueError):
+                    total = len(known)
+                return {
+                    "total_users": total,
+                    "known_users": known,
+                    "updated_at": str(data.get("updated_at") or "").strip(),
+                }
+        except Exception:
+            pass
+    return default_stats
+
+
+def save_user_stats(stats_dict) -> None:
+    _write_json_atomic(USER_STATS_FILE, stats_dict)
+
+
+user_stats = load_user_stats()
+
+
+def _visitor_key() -> str:
+    dev = (request.cookies.get(DEVICE_COOKIE_NAME) or request.form.get("client_device_id") or "").strip()
+    num = (request.cookies.get(NUMERIC_ID_COOKIE_NAME) or request.form.get("client_numeric_id") or "").strip()
+    if num.isdigit() and len(num) == 8:
+        return f"num:{num}"
+    if dev:
+        return f"dev:{dev}"
+    ua = (request.headers.get("User-Agent") or "").strip()
+    ip = (request.remote_addr or "").strip()
+    return "anon:" + hashlib.sha256(f"{ip}|{ua}".encode("utf-8")).hexdigest()[:24]
+
+
+def record_user_activity(count_unique: bool = True) -> dict:
+    now_ts = time.time()
+    cutoff = now_ts - ACTIVE_WINDOW_SECONDS
+    vkey = _visitor_key()
+
+    with _STATS_LOCK:
+        expired = [k for k, ts in _ACTIVE_VISITORS.items() if ts < cutoff]
+        for k in expired:
+            del _ACTIVE_VISITORS[k]
+        _ACTIVE_VISITORS[vkey] = now_ts
+        active_count = len(_ACTIVE_VISITORS)
+
+        known_list = list(user_stats.get("known_users") or [])
+        known_set = set(known_list)
+        if count_unique and vkey not in known_set:
+            known_list.append(vkey)
+            user_stats["known_users"] = known_list
+            user_stats["total_users"] = max(int(user_stats.get("total_users") or 0) + 1, len(known_list))
+            user_stats["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            save_user_stats(user_stats)
+        else:
+            user_stats["total_users"] = max(int(user_stats.get("total_users") or 0), len(known_list))
+
+        total_count = int(user_stats.get("total_users") or 0)
+
+    return {
+        "total_users": total_count,
+        "active_users": active_count,
+        "updated_at": user_stats.get("updated_at") or "",
+    }
+
+
+def get_user_counts() -> dict:
+    now_ts = time.time()
+    cutoff = now_ts - ACTIVE_WINDOW_SECONDS
+    with _STATS_LOCK:
+        expired = [k for k, ts in _ACTIVE_VISITORS.items() if ts < cutoff]
+        for k in expired:
+            del _ACTIVE_VISITORS[k]
+        active_count = len(_ACTIVE_VISITORS)
+        known_list = list(user_stats.get("known_users") or [])
+        total_count = max(int(user_stats.get("total_users") or 0), len(known_list))
+    return {
+        "total_users": total_count,
+        "active_users": active_count,
+        "updated_at": user_stats.get("updated_at") or "",
+    }
 
 
 def load_site_state():
@@ -80,11 +201,7 @@ def load_site_state():
 
 
 def save_site_state(state):
-    try:
-        with open(SITE_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    _write_json_atomic(SITE_STATE_FILE, state)
 
 
 site_state = load_site_state()
@@ -114,11 +231,7 @@ def load_banned_users():
 
 
 def save_banned_users(ban_list):
-    try:
-        with open(BANNED_USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(ban_list, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    _write_json_atomic(BANNED_USERS_FILE, ban_list)
 
 
 banned_users = load_banned_users()
@@ -146,11 +259,7 @@ def load_device_id_map():
 
 
 def save_device_id_map(id_map):
-    try:
-        with open(DEVICE_IDS_FILE, "w", encoding="utf-8") as f:
-            json.dump(id_map, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    _write_json_atomic(DEVICE_IDS_FILE, id_map)
 
 
 device_id_map = load_device_id_map()
@@ -246,6 +355,10 @@ def find_ban_entry(author_name: str = "", device_id: str = "", numeric_id: str =
     return None
 
 
+def is_admin() -> bool:
+    return bool(session.get("is_admin"))
+
+
 def is_user_banned(author_name: str = "") -> bool:
     if is_admin():
         return False
@@ -256,7 +369,11 @@ def is_user_banned(author_name: str = "") -> bool:
         or (device_id_map.get(fp_key, "") if fp_key else "")
         or (request.form.get("client_numeric_id") or "").strip()
     )
-    check_name = (author_name or "").strip() or (request.form.get("author_name") or "").strip() or (request.args.get("author_name") or "").strip()
+    check_name = (
+        (author_name or "").strip()
+        or (request.form.get("author_name") or "").strip()
+        or (request.args.get("author_name") or "").strip()
+    )
     return find_ban_entry(author_name=check_name, device_id=dev_id, numeric_id=num_id) is not None
 
 
@@ -281,11 +398,7 @@ def load_categories():
 
 
 def save_categories(cat_map):
-    try:
-        with open(CATEGORIES_FILE, "w", encoding="utf-8") as f:
-            json.dump(cat_map, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    _write_json_atomic(CATEGORIES_FILE, cat_map)
 
 
 categories_by_item = load_categories()
@@ -345,10 +458,6 @@ posts = []
 
 next_report_id = 1
 reports = []
-
-
-def is_admin() -> bool:
-    return bool(session.get("is_admin"))
 
 
 def find_post(post_id: int):
@@ -516,6 +625,27 @@ HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{ browser_title }}</title>
 <style>
+html, body {
+  scroll-behavior: auto !important;
+  overscroll-behavior: none !important;
+  overflow-anchor: none !important;
+}
+*, *::before, *::after {
+  scroll-behavior: auto !important;
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+button, [role="button"], a, input[type="button"], input[type="submit"] {
+  -webkit-tap-highlight-color: transparent !important;
+  touch-action: manipulation !important;
+  transform: none !important;
+}
+button:active, [role="button"]:active, a:active,
+button:focus, [role="button"]:focus, a:focus {
+  transform: none !important;
+}
+
 body { font-family: sans-serif; max-width: 820px; margin: 24px auto; padding: 0 16px; line-height: 1.6; }
 .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: nowrap; gap: 10px; background: #f4f6f8; padding: 10px 14px; border-radius: 6px; margin-bottom: 18px; }
 .topbar-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -526,21 +656,6 @@ body { font-family: sans-serif; max-width: 820px; margin: 24px auto; padding: 0 
 .ban-banner { border: 1px solid #f5c2c7; background: #fff5f5; color: #842029; border-radius: 8px; padding: 18px; margin: 16px 0; }
 .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .title-row h1 { margin: 0; }
-
-@keyframes mailboxGlow {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(255, 193, 7, 0.85), 0 0 10px rgba(255, 193, 7, 0.9);
-    background: #fff3cd;
-    border-color: #e0a800;
-    color: #5c4300;
-  }
-  50% {
-    box-shadow: 0 0 0 5px rgba(255, 193, 7, 0.25), 0 0 18px rgba(255, 140, 0, 0.95);
-    background: #ffe066;
-    border-color: #d97706;
-    color: #3d2c00;
-  }
-}
 
 .mailbox-btn {
   display: inline-flex;
@@ -561,7 +676,9 @@ body { font-family: sans-serif; max-width: 820px; margin: 24px auto; padding: 0 
   color: #fff;
 }
 .mailbox-btn.glowing {
-  animation: mailboxGlow 1.3s ease-in-out infinite;
+  background: #ffe066;
+  border-color: #d97706;
+  color: #3d2c00;
 }
 .unread-dot {
   display: none;
@@ -598,6 +715,8 @@ body { font-family: sans-serif; max-width: 820px; margin: 24px auto; padding: 0 
 .admin-menu-item-btn { display: inline-block; padding: 5px 12px; border-radius: 6px; border: 1px solid #0d6efd; background: #fff; color: #0d6efd; font-size: 13px; font-weight: bold; cursor: pointer; text-decoration: none; line-height: 1.4; }
 .admin-menu-item-btn.active { background: #0d6efd; color: #fff; }
 .admin-drawer { margin-top: 12px; padding-top: 12px; border-top: 1px solid #cfe2ff; }
+.stats-grid { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.stat-card { background: #fff; border: 1px solid #cfe2ff; border-radius: 6px; padding: 8px 14px; font-size: 14px; }
 .ban-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 .ban-item { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; background: #fff; border: 1px solid #f5c2c7; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
 .ban-preview-box { margin-top: 8px; margin-bottom: 10px; padding: 10px 12px; border-radius: 6px; border: 1px solid #cfe2ff; background: #fff; font-size: 13px; }
@@ -655,6 +774,36 @@ input[type="text"], input[type="url"], input[type="date"], input[type="time"], s
 table { width: 100%; border-collapse: collapse; margin-top: 10px; }
 th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px; }
 </style>
+<script>
+(function() {
+  if ("scrollRestoration" in history) {
+    history.scrollRestoration = "manual";
+  }
+  const origScrollTo = window.scrollTo.bind(window);
+  const origScrollBy = window.scrollBy.bind(window);
+  window.scrollTo = function(x, y) {
+    if (typeof x === "object" && x !== null) {
+      return origScrollTo({ left: x.left ?? window.scrollX, top: x.top ?? window.scrollY, behavior: "auto" });
+    }
+    return origScrollTo(x ?? window.scrollX, y ?? window.scrollY);
+  };
+  window.scrollBy = function(x, y) {
+    if (typeof x === "object" && x !== null) {
+      return origScrollBy({ left: x.left ?? 0, top: x.top ?? 0, behavior: "auto" });
+    }
+    return origScrollBy(x ?? 0, y ?? 0);
+  };
+  Element.prototype.scrollIntoView = function() {};
+  document.addEventListener("click", function(e) {
+    const linkOrBtn = e.target.closest("a, button, [role='button']");
+    if (!linkOrBtn) return;
+    const href = linkOrBtn.getAttribute("href");
+    if (href === "#" || (href && href.startsWith("#"))) {
+      e.preventDefault();
+    }
+  }, { passive: false });
+})();
+</script>
 </head>
 <body>
 <div class="topbar">
@@ -833,11 +982,27 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       <div class="admin-menu-header">
         <strong>管理者メニュー{% if site_paused %}（一般ユーザー利用一時停止中）{% endif %}</strong>
         <div class="admin-menu-btns">
+          <button type="button" id="openUsersStatsBtn" class="admin-menu-item-btn {% if active_admin_panel == 'users' %}active{% endif %}">利用者人数 (<span id="adminHeaderActiveUsers">{{ active_users_count }}</span>人利用中 / 累計<span id="adminHeaderTotalUsers">{{ total_users_count }}</span>人)</button>
           <button type="button" id="openAddCategoryBtn" class="admin-menu-item-btn {% if active_admin_panel == 'category' %}active{% endif %}">カテゴリーの追加</button>
           <button type="button" id="openAnnouncementBtn" class="admin-menu-item-btn {% if active_admin_panel == 'announcement' %}active{% endif %}">お知らせ</button>
           <button type="button" id="openPausePanelBtn" class="admin-menu-item-btn {% if active_admin_panel == 'pause' %}active{% endif %}">利用一時停止</button>
           <button type="button" id="openBanPanelBtn" class="admin-menu-item-btn {% if active_admin_panel == 'ban' %}active{% endif %}">垢バン ({{ banned_users|length }})</button>
           <a href="{{ url_for('view_reports') }}" class="admin-menu-item-btn {% if mode == 'reports' %}active{% endif %}">通報された投稿 ({{ reports|length }})</a>
+        </div>
+      </div>
+
+      <div id="adminUsersDrawer" class="admin-drawer" style="{% if active_admin_panel != 'users' %}display:none;{% endif %}">
+        <div class="stats-grid">
+          <div class="stat-card">
+            累計利用者数（コード更新後も保持）: <strong id="adminTotalUsersValue">{{ total_users_count }}</strong> 人
+          </div>
+          <div class="stat-card">
+            現在利用中の人数（直近{{ active_window_seconds }}秒）: <strong id="adminActiveUsersValue">{{ active_users_count }}</strong> 人
+          </div>
+          <button type="button" id="refreshUserStatsBtn" class="done-btn">人数を更新</button>
+        </div>
+        <div class="meta">
+          保存ファイル: <code>{{ user_stats_file }}</code>{% if user_stats_updated_at %} / 最終更新: {{ user_stats_updated_at }}{% endif %}
         </div>
       </div>
 
@@ -1154,9 +1319,9 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       const storedDev = localStorage.getItem(STORAGE_DEVICE_ID_KEY);
       const storedNum = localStorage.getItem(STORAGE_NUMERIC_ID_KEY);
       if (storedDev && !devId) devId = storedDev;
-      if (storedNum && /^\d{8}$/.test(storedNum) && !numId) numId = storedNum;
+      if (storedNum && /^\\d{8}$/.test(storedNum) && !numId) numId = storedNum;
       if (devId) localStorage.setItem(STORAGE_DEVICE_ID_KEY, devId);
-      if (numId && /^\d{8}$/.test(numId)) localStorage.setItem(STORAGE_NUMERIC_ID_KEY, numId);
+      if (numId && /^\\d{8}$/.test(numId)) localStorage.setItem(STORAGE_NUMERIC_ID_KEY, numId);
     } catch (e) {}
     if (clientDeviceIdInput && devId) clientDeviceIdInput.value = devId;
     if (clientNumericIdInput && numId) clientNumericIdInput.value = numId;
@@ -1211,6 +1376,11 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
 
   const panelConfig = [
     {
+      btn: document.getElementById("openUsersStatsBtn"),
+      drawer: document.getElementById("adminUsersDrawer"),
+      focusSelector: null
+    },
+    {
       btn: document.getElementById("openAddCategoryBtn"),
       drawer: document.getElementById("adminCatDrawer"),
       focusSelector: 'input[name="new_category"]'
@@ -1240,7 +1410,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       if (cfg.btn) cfg.btn.classList.toggle("active", shouldOpen);
       if (shouldOpen && cfg.focusSelector) {
         const el = cfg.drawer.querySelector(cfg.focusSelector);
-        if (el) el.focus();
+        if (el) el.focus({ preventScroll: true });
       }
     });
   }
@@ -1250,6 +1420,43 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       cfg.btn.addEventListener("click", function() { openAdminPanel(idx); });
     }
   });
+
+  const adminTotalUsersValue = document.getElementById("adminTotalUsersValue");
+  const adminActiveUsersValue = document.getElementById("adminActiveUsersValue");
+  const adminHeaderTotalUsers = document.getElementById("adminHeaderTotalUsers");
+  const adminHeaderActiveUsers = document.getElementById("adminHeaderActiveUsers");
+  const refreshUserStatsBtn = document.getElementById("refreshUserStatsBtn");
+
+  function applyUserCountsToDom(data) {
+    if (!data) return;
+    if (typeof data.total_users === "number") {
+      if (adminTotalUsersValue) adminTotalUsersValue.textContent = String(data.total_users);
+      if (adminHeaderTotalUsers) adminHeaderTotalUsers.textContent = String(data.total_users);
+    }
+    if (typeof data.active_users === "number") {
+      if (adminActiveUsersValue) adminActiveUsersValue.textContent = String(data.active_users);
+      if (adminHeaderActiveUsers) adminHeaderActiveUsers.textContent = String(data.active_users);
+    }
+  }
+
+  async function refreshAdminUserStats() {
+    if (!adminTotalUsersValue && !adminActiveUsersValue && !adminHeaderTotalUsers) return;
+    try {
+      const res = await fetch("{{ url_for('admin_user_stats_api') }}", {
+        headers: { "X-Requested-With": "fetch" }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      applyUserCountsToDom(data);
+    } catch (e) {}
+  }
+
+  if (refreshUserStatsBtn) {
+    refreshUserStatsBtn.addEventListener("click", refreshAdminUserStats);
+  }
+  if (adminHeaderTotalUsers || adminTotalUsersValue) {
+    setInterval(refreshAdminUserStats, 30000);
+  }
 
   const banNameInput = document.getElementById("banNameInput");
   const banNumericIdInput = document.getElementById("banNumericIdInput");
@@ -1329,7 +1536,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       } else {
         params.delete("ban_target_numeric_id");
       }
-      window.location.href = "{{ url_for('index') }}?" + params.toString() + "#postsListContainer";
+      window.location.href = "{{ url_for('index') }}?" + params.toString();
     });
   }
 
@@ -1896,6 +2103,11 @@ def render_board(
     num_id = get_or_create_numeric_id(dev_id)
     active_ban = None if admin_flag else find_ban_entry(device_id=dev_id, numeric_id=num_id)
 
+    if mode != "login":
+        counts = record_user_activity(count_unique=(not admin_flag))
+    else:
+        counts = get_user_counts()
+
     effective_ban_name = (ban_target_name or "").strip()[:64] if admin_flag else ""
     effective_ban_num = (ban_target_numeric_id or "").strip()[:8] if admin_flag else ""
     ban_matched_posts = find_matching_posts(effective_ban_name, effective_ban_num) if admin_flag else []
@@ -1945,6 +2157,11 @@ def render_board(
         announcement_updated_at=site_state.get("announcement_updated_at", ""),
         announcement_id=site_state.get("announcement_id", 0),
         active_admin_panel=active_admin_panel if admin_flag else "",
+        total_users_count=counts["total_users"],
+        active_users_count=counts["active_users"],
+        active_window_seconds=ACTIVE_WINDOW_SECONDS,
+        user_stats_file=USER_STATS_FILE,
+        user_stats_updated_at=counts["updated_at"],
         selected_service=svc,
         selected_item=itm,
         selected_category_filter=cat_f,
@@ -1956,6 +2173,14 @@ def render_board(
     )
     resp = make_response(rendered_html)
     return attach_device_cookies(resp, dev_id, num_id)
+
+
+@app.route("/admin/user-stats")
+def admin_user_stats_api():
+    if not is_admin():
+        return jsonify({"error": "forbidden"}), 403
+    counts = get_user_counts()
+    return jsonify(counts)
 
 
 @app.route("/admin/ban", methods=["POST"])
@@ -2139,6 +2364,9 @@ def resume_site_pause():
 def search_posts_api():
     if (is_site_paused() or is_user_banned()) and not is_admin():
         return jsonify({"html": "", "count": 0, "blocked": True}), 403
+
+    if not is_admin():
+        record_user_activity(count_unique=False)
 
     selected_service = request.args.get("service", "all")
     selected_item = request.args.get("item", "all")
