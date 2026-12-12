@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import threading
@@ -44,6 +45,7 @@ USER_STATS_FILE = os.path.join(DATA_DIR, "user_stats.json")
 DEVICE_COOKIE_NAME = "board_device_id"
 NUMERIC_ID_COOKIE_NAME = "board_numeric_id"
 ACTIVE_WINDOW_SECONDS = int(os.environ.get("ACTIVE_WINDOW_SECONDS", "30"))
+POST_COOLDOWN_SECONDS = int(os.environ.get("POST_COOLDOWN_SECONDS", "300"))  # 5分
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 ALLOWED_TYPES = ("LINE", "Discord")
@@ -59,6 +61,9 @@ ADMIN_PASSWORD_HASH = generate_password_hash(RAW_ADMIN_PASSWORD)
 
 _STATS_LOCK = threading.Lock()
 _ACTIVE_VISITORS: dict[str, float] = {}
+
+_COOLDOWN_LOCK = threading.Lock()
+_LAST_POST_TIMES: dict[str, float] = {}
 
 
 def _write_json_atomic(filepath: str, payload) -> None:
@@ -130,6 +135,60 @@ def _visitor_key() -> str:
     ua = (request.headers.get("User-Agent") or "").strip()
     ip = (request.remote_addr or "").strip()
     return "anon:" + hashlib.sha256(f"{ip}|{ua}".encode("utf-8")).hexdigest()[:24]
+
+
+def _post_cooldown_keys(dev_id: str = "", num_id: str = "", author_name: str = "") -> list[str]:
+    keys: list[str] = []
+    if num_id and num_id.isdigit() and len(num_id) == 8:
+        keys.append(f"num:{num_id}")
+    if dev_id:
+        keys.append(f"dev:{dev_id}")
+    norm_name = (author_name or "").strip().lower()
+    if norm_name:
+        keys.append("name:" + hashlib.sha256(norm_name.encode("utf-8")).hexdigest()[:24])
+    vkey = _visitor_key()
+    if vkey:
+        keys.append(vkey)
+    return list(dict.fromkeys(keys))
+
+
+def get_remaining_post_cooldown(dev_id: str = "", num_id: str = "", author_name: str = "") -> int:
+    if POST_COOLDOWN_SECONDS <= 0:
+        return 0
+    now_ts = time.time()
+    cutoff = now_ts - max(POST_COOLDOWN_SECONDS * 2, 3600)
+    keys = _post_cooldown_keys(dev_id=dev_id, num_id=num_id, author_name=author_name)
+    max_rem = 0
+    with _COOLDOWN_LOCK:
+        stale = [k for k, ts in _LAST_POST_TIMES.items() if ts < cutoff]
+        for k in stale:
+            del _LAST_POST_TIMES[k]
+        for k in keys:
+            last_ts = _LAST_POST_TIMES.get(k)
+            if last_ts is not None:
+                rem = int(math.ceil(POST_COOLDOWN_SECONDS - (now_ts - last_ts)))
+                if rem > max_rem:
+                    max_rem = rem
+    return max(0, max_rem)
+
+
+def record_post_cooldown(dev_id: str = "", num_id: str = "", author_name: str = "") -> None:
+    if POST_COOLDOWN_SECONDS <= 0:
+        return
+    now_ts = time.time()
+    keys = _post_cooldown_keys(dev_id=dev_id, num_id=num_id, author_name=author_name)
+    with _COOLDOWN_LOCK:
+        for k in keys:
+            _LAST_POST_TIMES[k] = now_ts
+
+
+def format_cooldown_remaining(seconds: int) -> str:
+    mins, secs = divmod(max(0, int(seconds)), 60)
+    if mins > 0 and secs > 0:
+        return f"{mins}分{secs}秒"
+    if mins > 0:
+        return f"{mins}分"
+    return f"{secs}秒"
 
 
 def _prune_expired_visitors_locked(now_ts: float) -> None:
@@ -1020,7 +1079,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       <div class="meta">現在届いているお知らせはありません。</div>
     {% endif %}
   </div>
-  <p class="meta">メールアドレス不要です。名前と丸枠アイコンはこの端末に自動保存され、次回からも使えます。</p>
+  <p class="meta">メールアドレス不要です。名前と丸枠アイコンはこの端末に自動保存され、次回からも使えます。連投は5分間のクールタイムがあります。</p>
 
   {% if is_admin %}
     <div class="admin-panel">
@@ -2598,6 +2657,26 @@ def index():
                 search_query=search_query,
             )
 
+        dev_id = get_current_device_id() or uuid.uuid4().hex
+        num_id = get_or_create_numeric_id(dev_id)
+
+        if not is_admin():
+            rem_cooldown = get_remaining_post_cooldown(
+                dev_id=dev_id,
+                num_id=num_id,
+                author_name=author_name,
+            )
+            if rem_cooldown > 0:
+                resp = render_board(
+                    error=f"連投制限中です。次の投稿まであと{format_cooldown_remaining(rem_cooldown)}お待ちください。",
+                    selected_service=selected_service,
+                    selected_item=selected_item,
+                    selected_category_filter=selected_category_filter,
+                    sort_order=sort_order,
+                    search_query=search_query,
+                )
+                return attach_device_cookies(resp, dev_id, num_id)
+
         post_type = (request.form.get("type") or "").strip()
         category = (request.form.get("category") or "").strip()
         subcategory = (request.form.get("subcategory") or "").strip()
@@ -2678,9 +2757,6 @@ def index():
                 search_query=search_query,
             )
 
-        dev_id = get_current_device_id() or uuid.uuid4().hex
-        num_id = get_or_create_numeric_id(dev_id)
-
         timestamp = now_str()
         post = {
             "id": next_post_id,
@@ -2701,6 +2777,8 @@ def index():
         }
         posts.append(post)
         next_post_id += 1
+        if not is_admin():
+            record_post_cooldown(dev_id=dev_id, num_id=num_id, author_name=author_name)
         resp = render_board(
             message="投稿を公開しました。",
             selected_service=selected_service,
