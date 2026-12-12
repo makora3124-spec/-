@@ -43,7 +43,7 @@ USER_STATS_FILE = os.path.join(DATA_DIR, "user_stats.json")
 
 DEVICE_COOKIE_NAME = "board_device_id"
 NUMERIC_ID_COOKIE_NAME = "board_numeric_id"
-ACTIVE_WINDOW_SECONDS = int(os.environ.get("ACTIVE_WINDOW_SECONDS", "120"))
+ACTIVE_WINDOW_SECONDS = int(os.environ.get("ACTIVE_WINDOW_SECONDS", "30"))
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 ALLOWED_TYPES = ("LINE", "Discord")
@@ -111,8 +111,18 @@ user_stats = load_user_stats()
 
 
 def _visitor_key() -> str:
-    dev = (request.cookies.get(DEVICE_COOKIE_NAME) or request.form.get("client_device_id") or "").strip()
-    num = (request.cookies.get(NUMERIC_ID_COOKIE_NAME) or request.form.get("client_numeric_id") or "").strip()
+    dev = (
+        request.cookies.get(DEVICE_COOKIE_NAME)
+        or request.form.get("client_device_id")
+        or request.args.get("client_device_id")
+        or ""
+    ).strip()
+    num = (
+        request.cookies.get(NUMERIC_ID_COOKIE_NAME)
+        or request.form.get("client_numeric_id")
+        or request.args.get("client_numeric_id")
+        or ""
+    ).strip()
     if num.isdigit() and len(num) == 8:
         return f"num:{num}"
     if dev:
@@ -122,16 +132,23 @@ def _visitor_key() -> str:
     return "anon:" + hashlib.sha256(f"{ip}|{ua}".encode("utf-8")).hexdigest()[:24]
 
 
-def record_user_activity(count_unique: bool = True) -> dict:
-    now_ts = time.time()
+def _prune_expired_visitors_locked(now_ts: float) -> None:
     cutoff = now_ts - ACTIVE_WINDOW_SECONDS
+    expired = [k for k, ts in _ACTIVE_VISITORS.items() if ts < cutoff]
+    for k in expired:
+        del _ACTIVE_VISITORS[k]
+
+
+def record_user_activity(count_unique: bool = True, is_active_now: bool = True) -> dict:
+    now_ts = time.time()
     vkey = _visitor_key()
 
     with _STATS_LOCK:
-        expired = [k for k, ts in _ACTIVE_VISITORS.items() if ts < cutoff]
-        for k in expired:
-            del _ACTIVE_VISITORS[k]
-        _ACTIVE_VISITORS[vkey] = now_ts
+        _prune_expired_visitors_locked(now_ts)
+        if is_active_now:
+            _ACTIVE_VISITORS[vkey] = now_ts
+        else:
+            _ACTIVE_VISITORS.pop(vkey, None)
         active_count = len(_ACTIVE_VISITORS)
 
         known_list = list(user_stats.get("known_users") or [])
@@ -154,13 +171,19 @@ def record_user_activity(count_unique: bool = True) -> dict:
     }
 
 
+def mark_visitor_inactive() -> int:
+    now_ts = time.time()
+    vkey = _visitor_key()
+    with _STATS_LOCK:
+        _prune_expired_visitors_locked(now_ts)
+        _ACTIVE_VISITORS.pop(vkey, None)
+        return len(_ACTIVE_VISITORS)
+
+
 def get_user_counts() -> dict:
     now_ts = time.time()
-    cutoff = now_ts - ACTIVE_WINDOW_SECONDS
     with _STATS_LOCK:
-        expired = [k for k, ts in _ACTIVE_VISITORS.items() if ts < cutoff]
-        for k in expired:
-            del _ACTIVE_VISITORS[k]
+        _prune_expired_visitors_locked(now_ts)
         active_count = len(_ACTIVE_VISITORS)
         known_list = list(user_stats.get("known_users") or [])
         total_count = max(int(user_stats.get("total_users") or 0), len(known_list))
@@ -1395,10 +1418,28 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
 
   const publicActiveUsersEl = document.getElementById("publicActiveUsers");
 
-  async function refreshPublicActiveUsers() {
+  function buildVisitorParams() {
+    const params = new URLSearchParams();
+    if (clientDeviceIdInput && clientDeviceIdInput.value) {
+      params.set("client_device_id", clientDeviceIdInput.value);
+    }
+    if (clientNumericIdInput && clientNumericIdInput.value) {
+      params.set("client_numeric_id", clientNumericIdInput.value);
+    }
+    return params;
+  }
+
+  async function refreshPublicActiveUsers(pingActive) {
     if (!publicActiveUsersEl) return;
+    if (document.hidden && pingActive) return;
     try {
-      const res = await fetch("{{ url_for('active_users_api') }}", {
+      const params = buildVisitorParams();
+      if (pingActive) {
+        params.set("ping", "1");
+      }
+      const query = params.toString();
+      const url = "{{ url_for('active_users_api') }}" + (query ? "?" + query : "");
+      const res = await fetch(url, {
         headers: { "X-Requested-With": "fetch" }
       });
       if (!res.ok) return;
@@ -1409,8 +1450,38 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     } catch (e) {}
   }
 
+  function notifyVisitorLeft() {
+    try {
+      const params = buildVisitorParams();
+      const query = params.toString();
+      const url = "{{ url_for('leave_site_api') }}" + (query ? "?" + query : "");
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(url, "");
+      } else {
+        fetch(url, { method: "POST", keepalive: true }).catch(function() {});
+      }
+    } catch (e) {}
+  }
+
   if (publicActiveUsersEl) {
-    setInterval(refreshPublicActiveUsers, 30000);
+    setInterval(function() {
+      if (!document.hidden) {
+        refreshPublicActiveUsers(true);
+      } else {
+        refreshPublicActiveUsers(false);
+      }
+    }, 10000);
+
+    document.addEventListener("visibilitychange", function() {
+      if (document.hidden) {
+        notifyVisitorLeft();
+      } else {
+        refreshPublicActiveUsers(true);
+      }
+    });
+
+    window.addEventListener("pagehide", notifyVisitorLeft);
+    window.addEventListener("beforeunload", notifyVisitorLeft);
   }
 
   const panelConfig = [
@@ -2135,7 +2206,7 @@ def render_board(
     active_ban = None if admin_flag else find_ban_entry(device_id=dev_id, numeric_id=num_id)
 
     if mode != "login":
-        counts = record_user_activity(count_unique=(not admin_flag))
+        counts = record_user_activity(count_unique=(not admin_flag), is_active_now=(not admin_flag))
     else:
         counts = get_user_counts()
 
@@ -2210,11 +2281,20 @@ def render_board(
 def active_users_api():
     if (is_site_paused() or is_user_banned()) and not is_admin():
         return jsonify({"active_users": 0, "blocked": True}), 403
-    if not is_admin():
-        counts = record_user_activity(count_unique=False)
+    ping_flag = request.args.get("ping") == "1"
+    if not is_admin() and ping_flag:
+        counts = record_user_activity(count_unique=False, is_active_now=True)
     else:
         counts = get_user_counts()
     return jsonify({"active_users": counts["active_users"]})
+
+
+@app.route("/api/leave", methods=["POST"])
+def leave_site_api():
+    if is_admin():
+        return jsonify({"active_users": get_user_counts()["active_users"]})
+    active_count = mark_visitor_inactive()
+    return jsonify({"active_users": active_count})
 
 
 @app.route("/admin/user-stats")
@@ -2411,7 +2491,7 @@ def search_posts_api():
         return jsonify({"html": "", "count": 0, "blocked": True}), 403
 
     if not is_admin():
-        record_user_activity(count_unique=False)
+        record_user_activity(count_unique=False, is_active_now=True)
 
     selected_service = request.args.get("service", "all")
     selected_item = request.args.get("item", "all")
