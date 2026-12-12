@@ -895,14 +895,59 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
     return origScrollBy(x ?? 0, y ?? 0);
   };
   Element.prototype.scrollIntoView = function() {};
+
+  const SCROLL_STORAGE_KEY = "board_saved_scroll_pos_v1";
+  const SCROLL_MAX_AGE_MS = 10000;
+
+  function saveScrollPosition() {
+    try {
+      sessionStorage.setItem(SCROLL_STORAGE_KEY, JSON.stringify({
+        x: window.scrollX || window.pageXOffset || 0,
+        y: window.scrollY || window.pageYOffset || 0,
+        ts: Date.now()
+      }));
+    } catch (e) {}
+  }
+
+  function restoreScrollPosition() {
+    try {
+      const raw = sessionStorage.getItem(SCROLL_STORAGE_KEY);
+      if (!raw) return;
+      const data = JSON.parse(raw);
+      sessionStorage.removeItem(SCROLL_STORAGE_KEY);
+      if (!data || typeof data.y !== "number") return;
+      if (typeof data.ts === "number" && Date.now() - data.ts > SCROLL_MAX_AGE_MS) return;
+      const targetX = typeof data.x === "number" ? data.x : 0;
+      const targetY = Math.max(0, data.y);
+      requestAnimationFrame(function() {
+        origScrollTo(targetX, targetY);
+        setTimeout(function() {
+          origScrollTo(targetX, targetY);
+        }, 30);
+      });
+    } catch (e) {}
+  }
+
   document.addEventListener("click", function(e) {
     const linkOrBtn = e.target.closest("a, button, [role='button']");
     if (!linkOrBtn) return;
     const href = linkOrBtn.getAttribute("href");
     if (href === "#" || (href && href.startsWith("#"))) {
       e.preventDefault();
+      return;
+    }
+    if (linkOrBtn.classList.contains("filter-link")) {
+      saveScrollPosition();
     }
   }, { passive: false });
+
+  document.addEventListener("submit", function() {
+    saveScrollPosition();
+  }, { passive: true });
+
+  window.addEventListener("pagehide", saveScrollPosition);
+  window.addEventListener("DOMContentLoaded", restoreScrollPosition);
+  window.addEventListener("load", restoreScrollPosition);
 })();
 </script>
 </head>
