@@ -851,6 +851,10 @@ input[type="text"], input[type="url"], input[type="date"], input[type="time"], s
 .control-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 14px; }
 .control-group:last-child { margin-bottom: 0; }
 .control-label { font-weight: bold; min-width: 112px; font-size: 13px; color: #333; }
+.subcat-filter-row { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; margin-top: -2px; margin-bottom: 10px; padding: 8px 10px; background: #eef6ff; border: 1px solid #cfe2ff; border-radius: 6px; font-size: 13px; }
+.subcat-filter-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; }
+.subcat-filter-link { padding: 3px 10px; border-radius: 999px; border: 1px solid #86b7fe; text-decoration: none; color: #084298; background: #fff; font-size: 13px; }
+.subcat-filter-link.active { background: #0d6efd; color: #fff; border-color: #0d6efd; font-weight: bold; }
 .filter-link { padding: 3px 10px; border-radius: 999px; border: 1px solid #ccc; text-decoration: none; color: #333; background: #fff; }
 .filter-link.active { background: #0d6efd; color: #fff; border-color: #0d6efd; font-weight: bold; }
 .search-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
@@ -936,7 +940,7 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
       e.preventDefault();
       return;
     }
-    if (linkOrBtn.classList.contains("filter-link")) {
+    if (linkOrBtn.classList.contains("filter-link") || linkOrBtn.classList.contains("subcat-filter-link")) {
       saveScrollPosition();
     }
   }, { passive: false });
@@ -1435,10 +1439,32 @@ th, td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 14px
 
     <div class="control-group">
       <span class="control-label">探してる項目</span>
-      <a href="{{ url_for('index', service=selected_service, item='all', category_filter=selected_category_filter, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="filter-link {% if selected_item == 'all' %}active{% endif %}">すべて</a>
-      <a href="{{ url_for('index', service=selected_service, item='宣伝', category_filter=selected_category_filter, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="filter-link {% if selected_item == '宣伝' %}active{% endif %}">宣伝</a>
-      <a href="{{ url_for('index', service=selected_service, item='イベント', category_filter=selected_category_filter, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="filter-link {% if selected_item == 'イベント' %}active{% endif %}">イベント</a>
+      <a href="{{ url_for('index', service=selected_service, item='all', category_filter='all', sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="filter-link {% if selected_item == 'all' %}active{% endif %}">すべて</a>
+      <a href="{{ url_for('index', service=selected_service, item='宣伝', category_filter='all' if selected_category_filter not in promo_subcategories else selected_category_filter, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="filter-link {% if selected_item == '宣伝' %}active{% endif %}">宣伝</a>
+      <a href="{{ url_for('index', service=selected_service, item='イベント', category_filter='all' if selected_category_filter not in event_subcategories else selected_category_filter, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="filter-link {% if selected_item == 'イベント' %}active{% endif %}">イベント</a>
     </div>
+
+    {% if selected_item == '宣伝' %}
+      <div class="subcat-filter-row">
+        <span class="control-label">宣伝カテゴリー</span>
+        <div class="subcat-filter-btns">
+          <a href="{{ url_for('index', service=selected_service, item='宣伝', category_filter='all', sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="subcat-filter-link {% if selected_category_filter == 'all' %}active{% endif %}">すべて</a>
+          {% for subcat in promo_subcategories %}
+            <a href="{{ url_for('index', service=selected_service, item='宣伝', category_filter='all' if selected_category_filter == subcat else subcat, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="subcat-filter-link {% if selected_category_filter == subcat %}active{% endif %}">{{ subcat }}</a>
+          {% endfor %}
+        </div>
+      </div>
+    {% elif selected_item == 'イベント' %}
+      <div class="subcat-filter-row">
+        <span class="control-label">イベントカテゴリー</span>
+        <div class="subcat-filter-btns">
+          <a href="{{ url_for('index', service=selected_service, item='イベント', category_filter='all', sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="subcat-filter-link {% if selected_category_filter == 'all' %}active{% endif %}">すべて</a>
+          {% for subcat in event_subcategories %}
+            <a href="{{ url_for('index', service=selected_service, item='イベント', category_filter='all' if selected_category_filter == subcat else subcat, sort=sort_order, q=search_query, ban_target_name=ban_target_name if is_admin else '', ban_target_numeric_id=ban_target_numeric_id if is_admin else '') }}" class="subcat-filter-link {% if selected_category_filter == subcat %}active{% endif %}">{{ subcat }}</a>
+          {% endfor %}
+        </div>
+      </div>
+    {% endif %}
 
     <div class="control-group">
       <span class="control-label">並び順</span>
